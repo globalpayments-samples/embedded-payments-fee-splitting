@@ -2,7 +2,7 @@
  * Embedded Payments Processing Application
  *
  * This Express application demonstrates embedded payments processing with fee splitting
- * using the Global Payments SDK. It handles card data from the frontend, validates seller
+ * using the Global Payments SDK. It charges the single use token from Hosted Fields, validates seller
  * information, and processes payments with automatic fee split calculation.
  */
 
@@ -18,7 +18,8 @@ import {
     CreditCardData,
     ApiError,
     Channel,
-    Environment
+    Environment,
+    GpApiService
 } from 'globalpayments-api';
 import multer from 'multer';
 import SellerManager from './lib/SellerManager.js';
@@ -54,6 +55,40 @@ ServicesContainer.configureService(config);
 /**
  * Utility function to sanitize postal code
  */
+/**
+ * Access token for Hosted Fields
+ *
+ * The page tokenizes the card in the Global Payments iframes, so the card
+ * number, expiry and CVV never reach this server. This token can only create
+ * a single use payment token.
+ */
+app.post('/get-access-token', async (req, res) => {
+    try {
+        const tokenConfig = new GpApiConfig();
+        tokenConfig.appId = process.env.GP_APP_ID;
+        tokenConfig.appKey = process.env.GP_APP_KEY;
+        tokenConfig.environment = config.environment;
+        tokenConfig.channel = Channel.CardNotPresent;
+        tokenConfig.country = 'US';
+        tokenConfig.permissions = ['PMT_POST_Create_Single'];
+        tokenConfig.secondsToExpire = 600;
+
+        const accessToken = await GpApiService.generateTransactionKey(tokenConfig);
+
+        res.json({
+            success: true,
+            token: accessToken.accessToken,
+            environment: config.environment === 'production' ? 'production' : 'sandbox'
+        });
+    } catch (error) {
+        console.error('Access token error:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Could not create the access token'
+        });
+    }
+});
+
 const sanitizePostalCode = (postalCode) => {
     if (!postalCode) return '';
     return postalCode.replace(/[^a-zA-Z0-9-]/g, '').slice(0, 10);
@@ -65,10 +100,7 @@ const sanitizePostalCode = (postalCode) => {
 app.post('/process-embedded-payments-payment', upload.none(), async (req, res) => {
     try {
         const {
-            card_name,
-            card_number,
-            card_expiry,
-            card_cvv,
+            payment_token,
             billing_zip,
             amount,
             seller_id,
@@ -76,8 +108,7 @@ app.post('/process-embedded-payments-payment', upload.none(), async (req, res) =
         } = req.body;
 
         // Validate required fields
-        if (!card_name || !card_number || !card_expiry || !card_cvv ||
-            !billing_zip || !amount || !seller_id) {
+        if (!payment_token || !billing_zip || !amount || !seller_id) {
             return res.status(400).json({
                 success: false,
                 message: 'Missing required fields'
@@ -115,25 +146,9 @@ app.post('/process-embedded-payments-payment', upload.none(), async (req, res) =
         splitDetails.sellerId = seller_id;
         splitDetails.sellerName = seller.name;
 
-        // Parse expiry date (MM/YY format)
-        const expiryParts = card_expiry.split('/');
-        if (expiryParts.length !== 2) {
-            return res.status(400).json({
-                success: false,
-                message: 'Invalid expiry date format. Use MM/YY'
-            });
-        }
-
-        const expiryMonth = expiryParts[0].padStart(2, '0');
-        const expiryYear = '20' + expiryParts[1];
-
-        // Initialize payment data with card details
+        // Charge the single use token the Hosted Fields created
         const card = new CreditCardData();
-        card.cardHolderName = card_name;
-        card.number = card_number.replace(/\s/g, '');
-        card.expMonth = expiryMonth;
-        card.expYear = expiryYear;
-        card.cvn = card_cvv;
+        card.token = payment_token;
 
         const address = new Address();
         address.postalCode = sanitizePostalCode(billing_zip);

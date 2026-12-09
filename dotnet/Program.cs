@@ -12,8 +12,8 @@ namespace CardPaymentSample;
 /// Card Payment Processing Application
 /// 
 /// This application demonstrates card payment processing using the Global Payments SDK.
-/// It provides endpoints for configuration and payment processing, handling tokenized
-/// card data to ensure secure payment processing.
+/// It provides an access token for Hosted Fields and charges the single use token they
+/// create, so card data never reaches the server.
 /// </summary>
 public class Program
 {
@@ -84,7 +84,53 @@ public class Program
     /// <param name="app">The web application to configure</param>
     private static void ConfigureEndpoints(WebApplication app)
     {
+        ConfigureAccessTokenEndpoint(app);
         ConfigureEmbeddedPaymentsEndpoint(app);
+    }
+
+    /// <summary>
+    /// Returns a short lived access token for Hosted Fields. It can only create a
+    /// single use payment token, and the card number, expiry and CVV are entered
+    /// in the Global Payments iframes so they never reach this server.
+    /// </summary>
+    /// <param name="app">The web application to configure</param>
+    private static void ConfigureAccessTokenEndpoint(WebApplication app)
+    {
+        app.MapPost("/get-access-token", () =>
+        {
+            try
+            {
+                var isProduction = "PRODUCTION".Equals(GetEnvVar("GP_API_ENVIRONMENT"));
+                var config = new GpApiConfig
+                {
+                    AppId = GetEnvVar("GP_APP_ID"),
+                    AppKey = GetEnvVar("GP_APP_KEY"),
+                    Environment = isProduction
+                        ? GlobalPayments.Api.Entities.Environment.PRODUCTION
+                        : GlobalPayments.Api.Entities.Environment.TEST,
+                    Channel = GlobalPayments.Api.Entities.Channel.CardNotPresent,
+                    Country = "US",
+                    Permissions = new[] { "PMT_POST_Create_Single" },
+                    SecondsToExpire = 600
+                };
+
+                var accessToken = GpApiService.GenerateTransactionKey(config);
+
+                return Results.Ok(new {
+                    success = true,
+                    token = accessToken.Token,
+                    environment = isProduction ? "production" : "sandbox"
+                });
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"Access token error: {ex.Message}");
+                return Results.Json(new {
+                    success = false,
+                    message = "Could not create the access token"
+                }, statusCode: 500);
+            }
+        });
     }
 
     /// <summary>
@@ -116,20 +162,14 @@ public class Program
         {
             // Parse form data from the request
             var form = await context.Request.ReadFormAsync();
-            var cardName = form["card_name"].ToString();
-            var cardNumber = form["card_number"].ToString();
-            var cardExpiry = form["card_expiry"].ToString();
-            var cardCvv = form["card_cvv"].ToString();
+            var paymentToken = form["payment_token"].ToString();
             var billingZip = form["billing_zip"].ToString();
             var amountStr = form["amount"].ToString();
             var sellerId = form["seller_id"].ToString();
             var platformFeeRateStr = form["platform_fee_rate"].ToString();
 
             // Validate required fields
-            if (string.IsNullOrEmpty(cardName) ||
-                string.IsNullOrEmpty(cardNumber) ||
-                string.IsNullOrEmpty(cardExpiry) ||
-                string.IsNullOrEmpty(cardCvv) ||
+            if (string.IsNullOrEmpty(paymentToken) ||
                 string.IsNullOrEmpty(billingZip) ||
                 string.IsNullOrEmpty(amountStr) ||
                 string.IsNullOrEmpty(sellerId))
@@ -180,26 +220,10 @@ public class Program
             splitDetails.SellerId = sellerId;
             splitDetails.SellerName = seller.Name;
 
-            // Parse expiry date (MM/YY format)
-            var expiryParts = cardExpiry.Split('/');
-            if (expiryParts.Length != 2
-                || !int.TryParse(expiryParts[0], out var expiryMonth)
-                || !int.TryParse("20" + expiryParts[1], out var expiryYear))
-            {
-                return Results.BadRequest(new {
-                    success = false,
-                    message = "Invalid expiry date format. Use MM/YY"
-                });
-            }
-
-            // Initialize payment data with card details
+            // Charge the single use token the Hosted Fields created
             var card = new CreditCardData
             {
-                CardHolderName = cardName,
-                Number = cardNumber.Replace(" ", ""),
-                ExpMonth = expiryMonth,
-                ExpYear = expiryYear,
-                Cvn = cardCvv
+                Token = paymentToken
             };
 
             // Create billing address for AVS verification

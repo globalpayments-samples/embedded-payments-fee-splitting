@@ -1,6 +1,6 @@
 # Embedded Payments — Fee Splitting
 
-Complete implementation of an embedded payments integration with automatic fee splitting across 4 programming languages. Uses the Global Payments GP-API to process card payments and calculate per-transaction splits between a platform and its sellers — all without hosted payment pages or client-side tokenization. All implementations use the official Global Payments SDK (`GpApiConfig`).
+Complete implementation of an embedded payments integration with automatic fee splitting across 4 programming languages. Uses the Global Payments GP-API to process card payments and calculate per-transaction splits between a platform and its sellers. The card number, expiry, CVV and card holder name are entered in Global Payments Hosted Fields (iframes loaded from `globalpayments.js`), which return a single use token, so raw card data never reaches your server. All implementations use the official Global Payments SDK (`GpApiConfig`).
 
 This project targets marketplace and platform use cases where the platform takes a configurable fee and pays out the remainder to the seller on each transaction.
 
@@ -24,16 +24,25 @@ Preview links (runs in browser via CodeSandbox):
 ```
 Browser                          Backend                         GP-API
    │                                │                               │
-   │  [User fills payment form]     │                               │
-   │  [Selects seller + amount]     │                               │
+   │── POST /get-access-token ────> │── generateTransactionKey ───> │
+   │                                │   PMT_POST_Create_Single      │
+   │                                │   secondsToExpire 600         │
+   │<─ { success, token,            │<─ access token ───────────────│
+   │     environment } ─────────────│                               │
+   │                                │                               │
+   │  GlobalPayments.configure({ accessToken, env })                │
+   │  GlobalPayments.creditCard.form('#credit-card')                │
+   │  [Card number, expiry, CVV and name are typed in GP iframes]   │
+   │── card data from the iframes ────────────────────────────────> │
+   │<─ single use token (paymentReference) ─────────────────────────│
    │                                │                               │
    │── POST /process-embedded-payments-payment ──────────────────>  │
-   │   card_name, card_number       │                               │
-   │   card_expiry, card_cvv        │                               │
-   │   billing_zip, amount          │── SellerManager.validate() ──>│ (local)
-   │   seller_id, platform_fee_rate │── SplitCalculator.split() ───>│ (local)
+   │   payment_token, billing_zip   │                               │
+   │   amount, seller_id            │── SellerManager.validate() ──>│ (local)
+   │   platform_fee_rate            │── SplitCalculator.split() ───>│ (local)
    │                                │                               │
    │                                │── card.charge(amount) ───────>│
+   │                                │   (CreditCardData, token only)│
    │                                │   withCurrency('USD')         │
    │                                │   withAddress(billingZip)     │
    │                                │<─ { transactionId } ──────────│
@@ -50,9 +59,15 @@ sequenceDiagram
     participant P as Platform Backend
     participant GP as GP API
 
-    B->>P: POST /process-embedded-payments-payment<br/>(card details, amount, seller_id, platform_fee_rate)
+    B->>P: POST /get-access-token
+    P->>GP: GpApiService.generateTransactionKey<br/>(PMT_POST_Create_Single, 600 seconds)
+    GP-->>P: access token
+    P-->>B: { success, token, environment }
+    B->>GP: Hosted Fields iframes tokenize the card<br/>(globalpayments.js, accessToken)
+    GP-->>B: single use token (paymentReference)
+    B->>P: POST /process-embedded-payments-payment<br/>(payment_token, billing_zip, amount, seller_id, platform_fee_rate)
     Note over P: Calculate fee split server-side:<br/>processingFee = (amount × 2.9%) + $0.30<br/>platformFee = amount × platform_fee_rate<br/>sellerPayout = amount − processingFee − platformFee
-    P->>GP: card.charge(amount) with GpApiConfig
+    P->>GP: card.charge(amount) with the single use token
     GP-->>P: { transactionId, status: "CAPTURED" }
     P-->>B: { transactionId, splitDetails: { processingFee, platformFee, sellerPayout } }
 ```
@@ -82,6 +97,7 @@ The `platform_fee_rate` defaults to 10% but can be passed per-request (valid ran
 
 - Global Payments developer account
 - GP-API credentials (`GP_APP_ID` and `GP_APP_KEY`) from the [developer portal](https://developer.globalpayments.com/)
+- A GP API app with the tokenization permission (`PMT_POST_Create_Single`), which the access token needs. A sandbox app without it gets `403 ACTION_NOT_AUTHORIZED` (detailed code `40212`, "Permission not enabled to execute action") when the iframes tokenize the card
 - Docker, or runtime for your chosen language (PHP 8.2.35+/8.3.36+/8.4.27+/8.5.12+, Node.js 24+, .NET 10+, Java 21+)
 
 ## Quick Start
@@ -139,8 +155,8 @@ mvn clean package cargo:run
 1. Open the app in your browser
 2. Enter an amount (minimum $0.50)
 3. Select a seller from the dropdown
-4. Fill in a test card number
-5. Submit and verify the fee split breakdown in the response
+4. Enter the test card `4263970000005262` in the card fields, with any future expiry and any CVV
+5. Submit the card form and verify the fee split breakdown in the response
 
 ## Docker Setup
 
@@ -166,37 +182,60 @@ Run a single service:
 docker-compose up nodejs
 ```
 
-## API Endpoint
+## API Endpoints
+
+### POST /get-access-token
+
+Returns a short lived GP-API access token for the Hosted Fields on the page. The backend creates it with the SDK (`GpApiService.generateTransactionKey`) with the `PMT_POST_Create_Single` permission and `secondsToExpire` set to 600, so it can only create a single use payment token. The request has no body.
+
+The GP API app behind `GP_APP_ID` and `GP_APP_KEY` needs the tokenization permission for this to work. A sandbox app without it gets `403 ACTION_NOT_AUTHORIZED` (detailed code `40212`, "Permission not enabled to execute action") when the iframes tokenize the card.
+
+**Example request:**
+```bash
+curl -X POST http://localhost:8000/get-access-token
+```
+
+**Success response (200):**
+```json
+{
+  "success": true,
+  "token": "<access token>",
+  "environment": "sandbox"
+}
+```
+
+`environment` is `"sandbox"`, or `"production"` when `GP_API_ENVIRONMENT=PRODUCTION`.
+
+**Error response (500):**
+```json
+{
+  "success": false,
+  "message": "Could not create the access token"
+}
+```
 
 ### POST /process-embedded-payments-payment
 
-Processes a charge and returns the transaction ID with a full fee split breakdown.
+Charges the single use token from the Hosted Fields and returns the transaction ID with a full fee split breakdown. The page posts these fields as `FormData` (`multipart/form-data`).
 
 **Request fields:**
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `card_name` | string | yes | Cardholder name |
-| `card_number` | string | yes | Card number (spaces stripped automatically) |
-| `card_expiry` | string | yes | Expiry date in `MM/YY` format |
-| `card_cvv` | string | yes | CVV / security code |
+| `payment_token` | string | yes | Single use token from the Hosted Fields (`paymentReference` in the `token-success` event) |
 | `billing_zip` | string | yes | Billing postal code |
 | `amount` | string | yes | Transaction amount (minimum `"0.50"`) |
 | `seller_id` | string | yes | Seller identifier (must match a record in `data/mock-sellers.json`) |
 | `platform_fee_rate` | float | no | Platform fee percentage 5–25 (default: env `PLATFORM_FEE_RATE` or `10`) |
 
-**Example request:**
-```json
-{
-  "card_name": "Jane Doe",
-  "card_number": "4263970000005262",
-  "card_expiry": "12/26",
-  "card_cvv": "123",
-  "billing_zip": "12345",
-  "amount": "100.00",
-  "seller_id": "seller_001",
-  "platform_fee_rate": 10
-}
+**Example request** (the token comes from the page, `PMT_xxx` is a placeholder):
+```bash
+curl -X POST http://localhost:8000/process-embedded-payments-payment \
+  -F payment_token='PMT_xxx' \
+  -F billing_zip='12345' \
+  -F amount='100.00' \
+  -F seller_id='seller_001' \
+  -F platform_fee_rate='10'
 ```
 
 **Success response (200):**
@@ -248,10 +287,9 @@ Each language implementation follows the same server-side sequence:
 
 **Step 1 — Validate input**
 ```
-All required fields present.
+payment_token, billing_zip, amount and seller_id present.
 seller_id must exist in SellerManager.
 amount must be ≥ $0.50.
-card_expiry must be MM/YY format.
 ```
 
 **Step 2 — Calculate fee split**
@@ -265,11 +303,8 @@ SplitCalculator.calculateSplit(amount, platformFeeRate):
 **Step 3 — Build CreditCardData**
 ```
 CreditCardData:
-  cardHolderName = card_name
-  number         = card_number (spaces stripped)
-  expMonth       = MM (from card_expiry)
-  expYear        = YYYY (20 + YY from card_expiry)
-  cvn            = card_cvv
+  token = payment_token
+(no card number, expiry or CVV ever reaches the server)
 ```
 
 **Step 4 — Charge through GP-API**
@@ -351,6 +386,8 @@ config.setCountry("US");
 ServicesContainer.configureService(config);
 ```
 
+The `/get-access-token` endpoint builds a second `GpApiConfig` from the same `GP_APP_ID`, `GP_APP_KEY` and `GP_API_ENVIRONMENT`, with `permissions = ['PMT_POST_Create_Single']` and `secondsToExpire = 600`, and passes it to `GpApiService.generateTransactionKey`.
+
 ## Environment Variables
 
 | Variable | Description | Required | Default |
@@ -381,6 +418,7 @@ embedded-payments-fee-splitting/
 ├── README.md               # This file
 ├── LICENSE
 ├── php/                    # PHP implementation (Docker: 8003)
+│   ├── get-access-token.php
 │   ├── process-embedded-payments-payment.php
 │   ├── router.php
 │   ├── composer.json
@@ -406,6 +444,7 @@ embedded-payments-fee-splitting/
 └── java/                   # Java implementation (Docker: 8004)
     ├── src/
     │   └── main/java/com/globalpayments/example/
+    │       ├── AccessTokenServlet.java
     │       ├── ProcessPaymentServlet.java
     │       ├── services/   # SellerManager, SplitCalculator
     │       └── models/     # Seller, SplitDetails
@@ -418,6 +457,7 @@ embedded-payments-fee-splitting/
 ## Features
 
 - Process GP-API payments with automatic fee splitting
+- Hosted Fields (Global Payments iframes) for the card number, expiry, CVV and card holder name
 - Support for platform and processing fees
 - Fee calculation: `processingFee = (amount × 2.9%) + $0.30`, `platformFee = amount × platformFeeRate`
 - 4-language implementations (PHP, Node.js, .NET, Java)
@@ -425,13 +465,13 @@ embedded-payments-fee-splitting/
 
 ## Security Notes
 
-This project uses **backend card processing** — card data is sent from the browser directly to your server, bypassing client-side tokenization. This approach gives full control over the processing flow but increases PCI scope.
+The card number, expiry, CVV and card holder name are entered in Global Payments iframes (Hosted Fields), so raw card data never reaches your server. The backend only receives a single use token (`payment_token`) and charges it. The access token from `/get-access-token` is limited to the `PMT_POST_Create_Single` permission and expires after 600 seconds.
 
 For production use:
-- **HTTPS is required** — never transmit card data over HTTP
-- **Do not log card numbers, CVVs, or expiry dates** at any step
-- **PCI DSS compliance** is the deployer's responsibility in this model
-- Consider hosted payment pages or client-side tokenization to reduce PCI scope
+- **HTTPS is required** for the page and both endpoints
+- **Do not log payment tokens or access tokens**. The PHP error log records only whether `payment_token` was present (`payment_token_present`)
+- **`/get-access-token` has no authentication in this demo**, so add your own checks before exposing it
+- **PCI DSS compliance** is still the deployer's responsibility, even though card data does not touch your server
 
 ## Troubleshooting
 
@@ -442,13 +482,16 @@ For production use:
 GP-API enforces a minimum charge of $0.50. Confirm the `amount` field is ≥ 0.50.
 
 **"Missing required fields" (400)**
-All of `card_name`, `card_number`, `card_expiry`, `card_cvv`, `billing_zip`, `amount`, and `seller_id` are required. `platform_fee_rate` is optional.
+All of `payment_token`, `billing_zip`, `amount`, and `seller_id` are required. `platform_fee_rate` is optional. If `payment_token` is missing, the Hosted Fields did not return a token, so check the browser console and the `/get-access-token` response.
 
 **"Payment processing failed" — GP-API error**
 Confirm `GP_APP_ID` and `GP_APP_KEY` are set correctly for the TEST environment. GP-API credentials from the developer portal start with app ID and app key values. Use test card numbers from the table above — TEST environment does not charge real cards.
 
-**Expiry format rejected**
-`card_expiry` must be `MM/YY` with a forward slash separator. Two-digit year only — the backend prepends `20` automatically. `12/2026` or `122026` will fail validation.
+**Card form does not load, or "Could not load the payment form"**
+The page calls `POST /get-access-token` first. If it returns 500 with "Could not create the access token", check that `GP_APP_ID` and `GP_APP_KEY` are correct for the environment set in `GP_API_ENVIRONMENT`, then check the server log for the SDK error. The app must also have the tokenization permission (`PMT_POST_Create_Single`).
+
+**403 `ACTION_NOT_AUTHORIZED`, code `40212` when submitting the card**
+"Permission not enabled to execute action". The GP API app does not have the tokenization permission (`PMT_POST_Create_Single`), so the iframes cannot create the single use token. Use a GP API app that has the permission.
 
 **Seller payout is negative**
 If `platform_fee_rate` is very high relative to a small amount, payout can go negative after fees. The fee rate is capped at 25% in the form, but validate server-side for direct API callers.

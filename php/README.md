@@ -1,6 +1,6 @@
 # PHP — Embedded Payments Fee Splitting
 
-PHP implementation of embedded payments processing with automatic fee splitting using the Global Payments GP-API. Card data is submitted directly to the server — no hosted fields or client-side tokenization required.
+PHP implementation of embedded payments processing with automatic fee splitting using the Global Payments GP-API. The card number, expiry, CVV and card holder name are entered in Global Payments Hosted Fields (iframes), so raw card data never reaches the server. The server creates an access token for the iframes and charges the single use token they return.
 
 ## Requirements
 
@@ -12,6 +12,7 @@ PHP implementation of embedded payments processing with automatic fee splitting 
 
 ```
 php/
+├── get-access-token.php                   # POST /get-access-token
 ├── process-embedded-payments-payment.php  # POST /process-embedded-payments-payment
 ├── router.php                             # PHP built-in server router
 ├── index.html                             # Payment form frontend
@@ -87,37 +88,78 @@ $config->country = 'US';
 ServicesContainer::configureService($config);
 ```
 
-## API Endpoint
+`get-access-token.php` builds a second `GpApiConfig` for the access token:
+
+```php
+use GlobalPayments\Api\Services\GpApiService;
+
+$config = new GpApiConfig();
+$config->appId = $_ENV['GP_APP_ID'];
+$config->appKey = $_ENV['GP_APP_KEY'];
+$config->environment = $isProduction ? Environment::PRODUCTION : Environment::TEST;
+$config->channel = Channel::CardNotPresent;
+$config->country = 'US';
+$config->permissions = ['PMT_POST_Create_Single'];
+$config->secondsToExpire = 600;
+
+$accessToken = GpApiService::generateTransactionKey($config);
+// $accessToken->accessToken is returned to the page
+```
+
+## API Endpoints
+
+### POST /get-access-token
+
+Returns a short lived GP-API access token for the Hosted Fields on the page. It is created with `GpApiService.generateTransactionKey` with the `PMT_POST_Create_Single` permission and `secondsToExpire` of 600, so it can only create a single use payment token. The request has no body. `router.php` only allows `POST` on this path.
+
+The GP API app behind `GP_APP_ID` and `GP_APP_KEY` needs the tokenization permission (`PMT_POST_Create_Single`) for this to work. A sandbox app without it gets `403 ACTION_NOT_AUTHORIZED` (detailed code `40212`, "Permission not enabled to execute action") when the iframes tokenize the card.
+
+**Example request:**
+```bash
+curl -X POST http://localhost:8000/get-access-token
+```
+
+**Success response (200):**
+```json
+{
+  "success": true,
+  "token": "<access token>",
+  "environment": "sandbox"
+}
+```
+
+`environment` is `"sandbox"`, or `"production"` when `GP_API_ENVIRONMENT=PRODUCTION`.
+
+**Error response (500):**
+```json
+{
+  "success": false,
+  "message": "Could not create the access token"
+}
+```
 
 ### POST /process-embedded-payments-payment
 
-Processes a charge and returns a transaction ID with fee split breakdown.
+Charges the single use token from the Hosted Fields and returns a transaction ID with fee split breakdown.
 
-**Request body (JSON or form-data):**
+**Request body (form fields, read from `$_POST`):**
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `card_name` | string | yes | Cardholder name |
-| `card_number` | string | yes | Card number |
-| `card_expiry` | string | yes | Expiry in `MM/YY` format |
-| `card_cvv` | string | yes | CVV / security code |
+| `payment_token` | string | yes | Single use token from the Hosted Fields (`paymentReference` in the `token-success` event) |
 | `billing_zip` | string | yes | Billing postal code |
 | `amount` | string | yes | Amount (minimum `"0.50"`) |
 | `seller_id` | string | yes | Seller ID from `data/mock-sellers.json` |
 | `platform_fee_rate` | float | no | Platform fee % 5–25 (default: env value or `10`) |
 
-**Example request:**
-```json
-{
-  "card_name": "Jane Doe",
-  "card_number": "4263970000005262",
-  "card_expiry": "12/26",
-  "card_cvv": "123",
-  "billing_zip": "12345",
-  "amount": "100.00",
-  "seller_id": "seller_001",
-  "platform_fee_rate": 10
-}
+**Example request** (the token comes from the page, `PMT_xxx` is a placeholder):
+```bash
+curl -X POST http://localhost:8000/process-embedded-payments-payment \
+  -F payment_token='PMT_xxx' \
+  -F billing_zip='12345' \
+  -F amount='100.00' \
+  -F seller_id='seller_001' \
+  -F platform_fee_rate='10'
 ```
 
 **Success response (200):**
@@ -179,13 +221,9 @@ $seller = SellerManager::getSellerById($sellerId);
 $calculator = new SplitCalculator($platformFeeRate);
 $splitDetails = $calculator->calculateSplit($amount);
 
-// 3. Build CreditCardData from raw card fields
+// 3. Build CreditCardData from the single use token (no card data on the server)
 $card = new CreditCardData();
-$card->cardHolderName = $cardName;
-$card->number = str_replace(' ', '', $cardNumber);
-$card->expMonth = $expiryMonth;  // MM
-$card->expYear  = '20' . $expiryYear;  // YYYY
-$card->cvn = $cardCvv;
+$card->token = $_POST['payment_token'];
 
 // 4. Charge through GP-API
 $address = new Address();
@@ -230,13 +268,16 @@ docker-compose up php
 `seller_id` must match a key in `data/mock-sellers.json`. The payment form populates the dropdown automatically, so manually submitted requests must use exact seller IDs from the file.
 
 **"Missing required fields" (400)**
-All of `card_name`, `card_number`, `card_expiry`, `card_cvv`, `billing_zip`, `amount`, and `seller_id` are required. Missing any one will return 400 without hitting GP-API.
+All of `payment_token`, `billing_zip`, `amount`, and `seller_id` are required. Missing any one will return 400 without hitting GP-API.
 
 **"Payment processing failed" — GP-API error**
 Confirm `GP_APP_ID` and `GP_APP_KEY` in `.env` match a valid TEST environment account. Use test card numbers — the TEST environment does not process real cards. Restart `./run.sh` after editing `.env`.
 
-**Expiry date rejected**
-`card_expiry` must be `MM/YY` — two-digit month, slash, two-digit year. The backend prepends `20` to the year automatically. Formats like `1226` or `12/2026` will fail.
+**Card form does not load, or "Could not load the payment form"**
+The page calls `POST /get-access-token` first. If it returns 500 with "Could not create the access token", check that `GP_APP_ID` and `GP_APP_KEY` in `.env` are correct for the environment set in `GP_API_ENVIRONMENT`, then check the PHP error log for the SDK error. The app must also have the tokenization permission (`PMT_POST_Create_Single`).
+
+**403 `ACTION_NOT_AUTHORIZED`, code `40212` when submitting the card**
+"Permission not enabled to execute action". The GP API app does not have the tokenization permission (`PMT_POST_Create_Single`), so the iframes cannot create the single use token. Use a GP API app that has the permission.
 
 **`composer install` fails**
 Requires a patched PHP release (8.2.35+, 8.3.36+, 8.4.27+, or 8.5.12+) and Composer 2.x. Confirm with `php -v` and `composer --version`. Missing extensions `ext-curl` or `ext-json` will cause install failures — install via your OS package manager (e.g., `apt install php8-curl php8-json`).

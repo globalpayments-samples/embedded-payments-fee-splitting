@@ -29,7 +29,7 @@ import org.json.JSONObject;
  * Embedded Payments Processing Servlet
  *
  * This servlet demonstrates embedded payments processing with fee splitting
- * using the Global Payments SDK. It handles card data from the frontend,
+ * using the Global Payments SDK. It charges the single use token from Hosted Fields,
  * validates seller information, and processes payments with automatic fee split calculation.
  *
  * @author Global Payments
@@ -86,7 +86,7 @@ public class ProcessPaymentServlet extends HttpServlet {
 
     /**
      * Handles POST requests to /process-embedded-payments-payment endpoint.
-     * Processes embedded payments with fee splitting using card data.
+     * Processes embedded payments with fee splitting using a Hosted Fields token.
      *
      * @param request The HTTP request containing payment details
      * @param response The HTTP response
@@ -101,26 +101,19 @@ public class ProcessPaymentServlet extends HttpServlet {
 
         try {
             // Extract parameters
-            String cardName = request.getParameter("card_name");
-            String cardNumber = request.getParameter("card_number");
-            String cardExpiry = request.getParameter("card_expiry");
-            String cardCvv = request.getParameter("card_cvv");
+            String paymentToken = request.getParameter("payment_token");
             String zip = request.getParameter("billing_zip");
             String amountStr = request.getParameter("amount");
             String sellerId = request.getParameter("seller_id");
             String feeRateStr = request.getParameter("platform_fee_rate");
 
             // Validate required fields
-            boolean hasCardName = cardName != null && !cardName.trim().isEmpty();
-            boolean hasCardNumber = cardNumber != null && !cardNumber.trim().isEmpty();
-            boolean hasCardExpiry = cardExpiry != null && !cardExpiry.trim().isEmpty();
-            boolean hasCardCvv = cardCvv != null && !cardCvv.trim().isEmpty();
+            boolean hasPaymentToken = paymentToken != null && !paymentToken.trim().isEmpty();
             boolean hasZip = zip != null && !zip.trim().isEmpty();
             boolean hasAmount = amountStr != null && !amountStr.trim().isEmpty();
             boolean hasSellerId = sellerId != null && !sellerId.trim().isEmpty();
 
-            if (!hasCardName || !hasCardNumber || !hasCardExpiry || !hasCardCvv ||
-                !hasZip || !hasAmount || !hasSellerId) {
+            if (!hasPaymentToken || !hasZip || !hasAmount || !hasSellerId) {
                 response.setStatus(HttpServletResponse.SC_BAD_REQUEST);
                 response.getWriter().write("{\"success\":false,\"message\":\"Missing required fields\"}");
                 return;
@@ -170,32 +163,9 @@ public class ProcessPaymentServlet extends HttpServlet {
             splitDetails.setSellerId(sellerId);
             splitDetails.setSellerName(seller.getName());
 
-            // Parse expiry date (MM/YY format)
-            String[] expiryParts = cardExpiry.split("/");
-            if (expiryParts.length != 2) {
-                response.setStatus(HttpServletResponse.SC_BAD_REQUEST);
-                response.getWriter().write("{\"success\":false,\"message\":\"Invalid expiry date format. Use MM/YY\"}");
-                return;
-            }
-
-            Integer expiryMonth;
-            Integer expiryYear;
-            try {
-                expiryMonth = Integer.parseInt(expiryParts[0]);
-                expiryYear = Integer.parseInt("20" + expiryParts[1]);
-            } catch (NumberFormatException e) {
-                response.setStatus(HttpServletResponse.SC_BAD_REQUEST);
-                response.getWriter().write("{\"success\":false,\"message\":\"Invalid expiry date format. Use MM/YY\"}");
-                return;
-            }
-
-            // Initialize payment data with card details
+            // Charge the single use token the Hosted Fields created
             CreditCardData card = new CreditCardData();
-            card.setCardHolderName(cardName);
-            card.setNumber(cardNumber.replace(" ", ""));
-            card.setExpMonth(expiryMonth);
-            card.setExpYear(expiryYear);
-            card.setCvn(cardCvv);
+            card.setToken(paymentToken);
 
             Address address = new Address();
             address.setPostalCode(sanitizePostalCode(zip));
