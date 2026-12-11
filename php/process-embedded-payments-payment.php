@@ -45,13 +45,14 @@ ini_set('display_errors', '0');
  */
 function configureSdk(): void
 {
+    // .env is optional, the variables can also come from the environment (Docker)
     $dotenv = Dotenv::createImmutable(__DIR__);
-    $dotenv->load();
+    $dotenv->safeLoad();
 
     $config = new GpApiConfig();
     $config->appId = $_ENV['GP_APP_ID'];
     $config->appKey = $_ENV['GP_APP_KEY'];
-    $config->environment = $_ENV['GP_API_ENVIRONMENT'] === 'PRODUCTION'
+    $config->environment = ($_ENV['GP_API_ENVIRONMENT'] ?? '') === 'PRODUCTION'
         ? Environment::PRODUCTION
         : Environment::TEST;
     $config->channel = Channel::CardNotPresent;
@@ -62,15 +63,6 @@ function configureSdk(): void
 
 // Initialize SDK configuration
 configureSdk();
-
-// DEBUG: Log credential verification (REMOVE IN PRODUCTION)
-error_log('=== GP API Configuration Debug ===');
-error_log('APP_ID loaded: ' . (isset($_ENV['GP_APP_ID']) ? 'YES' : 'NO'));
-error_log('APP_ID value: ' . ($_ENV['GP_APP_ID'] ?? 'NOT_SET'));
-error_log('APP_KEY loaded: ' . (isset($_ENV['GP_APP_KEY']) ? 'YES' : 'NO'));
-error_log('APP_KEY length: ' . (isset($_ENV['GP_APP_KEY']) ? strlen($_ENV['GP_APP_KEY']) : 0));
-error_log('Environment: ' . ($_ENV['GP_API_ENVIRONMENT'] ?? 'NOT_SET'));
-error_log('==================================');
 
 // Set response content type to JSON
 header('Content-Type: application/json');
@@ -101,8 +93,14 @@ try {
     $address->postalCode = Utils::sanitizePostalCode($_POST['billing_zip']);
 
     // Calculate fee split
-    $platformFeeRate = floatval($_POST['platform_fee_rate'] ?? 10.0);
-    $calculator = new SplitCalculator($platformFeeRate);
+    $platformFeeRate = $_POST['platform_fee_rate'] ?? '';
+    if ($platformFeeRate === '') {
+        $platformFeeRate = $_ENV['PLATFORM_FEE_RATE'] ?? '10';
+    }
+    if (!is_numeric($platformFeeRate) || $platformFeeRate < 5 || $platformFeeRate > 25) {
+        throw new ApiException('Platform fee must be between 5% and 25%');
+    }
+    $calculator = new SplitCalculator((float) $platformFeeRate);
     $splitDetails = $calculator->calculateSplit($amount);
 
     // Add seller information to split details
@@ -186,7 +184,7 @@ try {
         ]
     ]);
     exit;
-} catch (\Exception $e) {
+} catch (\Throwable $e) {
     // Log general error information
     error_log('=== General Server Error ===');
     error_log('Error Type: ' . get_class($e));
