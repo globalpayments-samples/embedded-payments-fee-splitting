@@ -6,8 +6,8 @@ declare(strict_types=1);
  * Embedded Payments Processing Script
  *
  * This script demonstrates embedded payments processing with fee splitting
- * using the Global Payments SDK (GP API). It handles tokenized card data from
- * the Drop-In UI, validates seller information, and processes payments with
+ * using the Global Payments SDK (GP API). It charges the single use token from
+ * Hosted Fields, validates seller information, and processes payments with
  * automatic fee split calculation.
  *
  * PHP version 7.4 or higher
@@ -69,8 +69,7 @@ header('Content-Type: application/json');
 
 try {
     // Validate required fields
-    if (!isset($_POST['card_name'], $_POST['card_number'], $_POST['card_expiry'], $_POST['card_cvv'],
-               $_POST['billing_zip'], $_POST['amount'], $_POST['seller_id'])) {
+    if (empty($_POST['payment_token']) || !isset($_POST['billing_zip'], $_POST['amount'], $_POST['seller_id'])) {
         throw new ApiException('Missing required fields');
     }
 
@@ -107,22 +106,9 @@ try {
     $splitDetails['sellerId'] = $sellerId;
     $splitDetails['sellerName'] = $seller['name'];
 
-    // Parse expiry date (MM/YY format)
-    $expiryParts = explode('/', $_POST['card_expiry']);
-    if (count($expiryParts) !== 2) {
-        throw new ApiException('Invalid expiry date format. Use MM/YY');
-    }
-
-    $expiryMonth = str_pad($expiryParts[0], 2, '0', STR_PAD_LEFT);
-    $expiryYear = '20' . $expiryParts[1]; // Convert YY to YYYY
-
-    // Initialize payment data with card details
+    // Charge the single use token the Hosted Fields created
     $card = new CreditCardData();
-    $card->cardHolderName = $_POST['card_name'];
-    $card->number = str_replace(' ', '', $_POST['card_number']);
-    $card->expMonth = $expiryMonth;
-    $card->expYear = $expiryYear;
-    $card->cvn = $_POST['card_cvv'];
+    $card->token = $_POST['payment_token'];
 
     // Process the payment transaction with specified amount
     $response = $card->charge($amount)
@@ -165,9 +151,7 @@ try {
     error_log('Request Data: ' . json_encode([
         'amount' => $_POST['amount'] ?? 'missing',
         'seller_id' => $_POST['seller_id'] ?? 'missing',
-        'card_name_present' => isset($_POST['card_name']),
-        'card_number_present' => isset($_POST['card_number']),
-        'card_bin' => isset($_POST['card_number']) ? substr($_POST['card_number'], 0, 6) : 'N/A',
+        'payment_token_present' => !empty($_POST['payment_token']),
     ]));
     error_log('Stack Trace: ' . $e->getTraceAsString());
     error_log('===============================');

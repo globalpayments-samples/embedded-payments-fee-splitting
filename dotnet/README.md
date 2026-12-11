@@ -1,6 +1,6 @@
 # .NET — Embedded Payments Fee Splitting
 
-ASP.NET Core implementation of embedded payments processing with automatic fee splitting using the Global Payments GP-API. Card data is submitted directly to the server — no hosted fields or client-side tokenization required.
+ASP.NET Core implementation of embedded payments processing with automatic fee splitting using the Global Payments GP-API. The card number, expiry, CVV and card holder name are entered in Global Payments Hosted Fields (iframes), so raw card data never reaches the server. The server creates an access token for the iframes and charges the single use token they return.
 
 ## Requirements
 
@@ -11,7 +11,7 @@ ASP.NET Core implementation of embedded payments processing with automatic fee s
 
 ```
 dotnet/
-├── Program.cs              # ASP.NET Core minimal API — POST /process-embedded-payments-payment
+├── Program.cs              # ASP.NET Core minimal API: POST /get-access-token, POST /process-embedded-payments-payment
 ├── wwwroot/
 │   └── index.html          # Payment form frontend (served as static file)
 ├── Services/
@@ -92,37 +92,78 @@ ServicesContainer.ConfigureService(new GpApiConfig
 });
 ```
 
-## API Endpoint
+The `/get-access-token` endpoint (`ConfigureAccessTokenEndpoint()`) builds a second `GpApiConfig` for the access token:
+
+```csharp
+var config = new GpApiConfig
+{
+    AppId = GetEnvVar("GP_APP_ID"),
+    AppKey = GetEnvVar("GP_APP_KEY"),
+    Environment = isProduction ? Environment.PRODUCTION : Environment.TEST,
+    Channel = Channel.CardNotPresent,
+    Country = "US",
+    Permissions = new[] { "PMT_POST_Create_Single" },
+    SecondsToExpire = 600
+};
+
+var accessToken = GpApiService.GenerateTransactionKey(config);
+// accessToken.Token is returned to the page
+```
+
+## API Endpoints
+
+### POST /get-access-token
+
+Returns a short lived GP-API access token for the Hosted Fields on the page. It is created with `GpApiService.generateTransactionKey` with the `PMT_POST_Create_Single` permission and `secondsToExpire` of 600, so it can only create a single use payment token. The request has no body.
+
+The GP API app behind `GP_APP_ID` and `GP_APP_KEY` needs the tokenization permission (`PMT_POST_Create_Single`) for this to work. A sandbox app without it gets `403 ACTION_NOT_AUTHORIZED` (detailed code `40212`, "Permission not enabled to execute action") when the iframes tokenize the card.
+
+**Example request:**
+```bash
+curl -X POST http://localhost:8000/get-access-token
+```
+
+**Success response (200):**
+```json
+{
+  "success": true,
+  "token": "<access token>",
+  "environment": "sandbox"
+}
+```
+
+`environment` is `"sandbox"`, or `"production"` when `GP_API_ENVIRONMENT=PRODUCTION`.
+
+**Error response (500):**
+```json
+{
+  "success": false,
+  "message": "Could not create the access token"
+}
+```
 
 ### POST /process-embedded-payments-payment
 
-Processes a charge and returns a transaction ID with fee split breakdown.
+Charges the single use token from the Hosted Fields and returns a transaction ID with fee split breakdown. The fields are read from the form (`ReadFormAsync`).
 
 **Request fields:**
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `card_name` | string | yes | Cardholder name |
-| `card_number` | string | yes | Card number (spaces stripped) |
-| `card_expiry` | string | yes | Expiry in `MM/YY` format |
-| `card_cvv` | string | yes | CVV / security code |
+| `payment_token` | string | yes | Single use token from the Hosted Fields (`paymentReference` in the `token-success` event) |
 | `billing_zip` | string | yes | Billing postal code |
 | `amount` | string | yes | Amount (minimum `"0.50"`) |
 | `seller_id` | string | yes | Seller ID from `data/mock-sellers.json` |
 | `platform_fee_rate` | decimal | no | Platform fee % 5–25 (default: env value or `10`) |
 
-**Example request:**
-```json
-{
-  "card_name": "Jane Doe",
-  "card_number": "4263970000005262",
-  "card_expiry": "12/26",
-  "card_cvv": "123",
-  "billing_zip": "12345",
-  "amount": "100.00",
-  "seller_id": "seller_001",
-  "platform_fee_rate": 10
-}
+**Example request** (the token comes from the page, `PMT_xxx` is a placeholder):
+```bash
+curl -X POST http://localhost:8000/process-embedded-payments-payment \
+  -F payment_token='PMT_xxx' \
+  -F billing_zip='12345' \
+  -F amount='100.00' \
+  -F seller_id='seller_001' \
+  -F platform_fee_rate='10'
 ```
 
 **Success response (200):**
@@ -184,15 +225,10 @@ var seller = _sellerManager.GetSellerById(sellerId);
 var calculator = new SplitCalculator(platformFeeRate);
 var splitDetails = calculator.CalculateSplit(amount);
 
-// 3. Parse expiry and build CreditCardData
-var expiryParts = cardExpiry.Split('/');
+// 3. Build CreditCardData from the single use token (no card data on the server)
 var card = new CreditCardData
 {
-    CardHolderName = cardName,
-    Number = cardNumber.Replace(" ", ""),
-    ExpMonth = expiryParts[0].PadLeft(2, '0'),
-    ExpYear = "20" + expiryParts[1],
-    Cvn = cardCvv
+    Token = paymentToken
 };
 
 // 4. Process charge
@@ -237,7 +273,7 @@ docker-compose up dotnet
 `seller_id` must match an entry in `data/mock-sellers.json`. The form populates the seller dropdown automatically, so direct API callers must use exact seller IDs.
 
 **"Missing required fields" (400)**
-All of `card_name`, `card_number`, `card_expiry`, `card_cvv`, `billing_zip`, `amount`, and `seller_id` are required. Confirm all fields are included in the request body.
+All of `payment_token`, `billing_zip`, `amount`, and `seller_id` are required. Confirm all fields are included in the request body.
 
 **"Payment processing failed" — GP-API error**
 Confirm `GP_APP_ID` and `GP_APP_KEY` in `.env` are valid TEST credentials. The SDK reads environment variables at startup via `DotEnv.Load()` — restart `dotnet run` after editing `.env`. Check the console for the raw error from GP-API.
@@ -248,5 +284,8 @@ The frontend is served from `wwwroot/`. Ensure `app.UseStaticFiles()` and `app.U
 **`dotnet run` fails to resolve packages**
 Requires .NET 10.0+. Confirm with `dotnet --version`. Run `dotnet restore` to pull fresh packages. If `GlobalPayments.Api` fails, clear the NuGet cache: `dotnet nuget locals all --clear`.
 
-**Expiry date rejected**
-`card_expiry` must be `MM/YY` — two digits, slash, two digits. The backend splits on `/` and prepends `20` to the year. Formats like `12/2026` or `1226` will fail parsing.
+**Card form does not load, or "Could not load the payment form"**
+The page calls `POST /get-access-token` first. If it returns 500 with "Could not create the access token", check that `GP_APP_ID` and `GP_APP_KEY` in `.env` are correct for the environment set in `GP_API_ENVIRONMENT`, then check the console for the SDK error. The app must also have the tokenization permission (`PMT_POST_Create_Single`).
+
+**403 `ACTION_NOT_AUTHORIZED`, code `40212` when submitting the card**
+"Permission not enabled to execute action". The GP API app does not have the tokenization permission (`PMT_POST_Create_Single`), so the iframes cannot create the single use token. Use a GP API app that has the permission.

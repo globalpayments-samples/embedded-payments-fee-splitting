@@ -48,6 +48,10 @@ if (isset($pathInfo['extension']) && in_array(strtolower($pathInfo['extension'])
 
 // API endpoint routing
 $endpointMap = [
+    'get-access-token' => [
+        'file' => 'get-access-token.php',
+        'methods' => ['POST']
+    ],
     'process-embedded-payments-payment' => [
         'file' => 'process-embedded-payments-payment.php',
         'methods' => ['POST']

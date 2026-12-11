@@ -1,6 +1,6 @@
 # Java — Embedded Payments Fee Splitting
 
-Jakarta EE/Servlet implementation of embedded payments processing with automatic fee splitting using the Global Payments GP-API. Card data is submitted directly to the server — no hosted fields or client-side tokenization required.
+Jakarta EE/Servlet implementation of embedded payments processing with automatic fee splitting using the Global Payments GP-API. The card number, expiry, CVV and card holder name are entered in Global Payments Hosted Fields (iframes), so raw card data never reaches the server. The server creates an access token for the iframes and charges the single use token they return.
 
 ## Requirements
 
@@ -15,6 +15,7 @@ java/
 ├── src/
 │   └── main/
 │       ├── java/com/globalpayments/example/
+│       │   ├── AccessTokenServlet.java     # POST /get-access-token
 │       │   ├── ProcessPaymentServlet.java  # POST /process-embedded-payments-payment
 │       │   ├── services/
 │       │   │   ├── SellerManager.java      # Loads and validates sellers
@@ -102,37 +103,79 @@ config.setCountry("US");
 ServicesContainer.configureService(config);
 ```
 
-## API Endpoint
+`AccessTokenServlet.java` builds a second `GpApiConfig` for the access token:
+
+```java
+import com.global.api.entities.gpApi.entities.AccessTokenInfo;
+import com.global.api.services.GpApiService;
+
+GpApiConfig config = new GpApiConfig();
+config.setAppId(dotenv.get("GP_APP_ID"));
+config.setAppKey(dotenv.get("GP_APP_KEY"));
+config.setEnvironment(isProduction ? Environment.PRODUCTION : Environment.TEST);
+config.setChannel(Channel.CardNotPresent);
+config.setCountry("US");
+config.setPermissions(new String[] {"PMT_POST_Create_Single"});
+config.setSecondsToExpire(600);
+
+AccessTokenInfo accessToken = GpApiService.generateTransactionKey(config);
+// accessToken.getAccessToken() is returned to the page
+```
+
+## API Endpoints
+
+### POST /get-access-token
+
+Returns a short lived GP-API access token for the Hosted Fields on the page. It is created with `GpApiService.generateTransactionKey` with the `PMT_POST_Create_Single` permission and `secondsToExpire` of 600, so it can only create a single use payment token. The request has no body.
+
+The GP API app behind `GP_APP_ID` and `GP_APP_KEY` needs the tokenization permission (`PMT_POST_Create_Single`) for this to work. A sandbox app without it gets `403 ACTION_NOT_AUTHORIZED` (detailed code `40212`, "Permission not enabled to execute action") when the iframes tokenize the card.
+
+**Example request:**
+```bash
+curl -X POST http://localhost:8000/get-access-token
+```
+
+**Success response (200):**
+```json
+{
+  "success": true,
+  "token": "<access token>",
+  "environment": "sandbox"
+}
+```
+
+`environment` is `"sandbox"`, or `"production"` when `GP_API_ENVIRONMENT=PRODUCTION`.
+
+**Error response (500):**
+```json
+{
+  "success": false,
+  "message": "Could not create the access token"
+}
+```
 
 ### POST /process-embedded-payments-payment
 
-Processes a charge and returns a transaction ID with fee split breakdown.
+Charges the single use token from the Hosted Fields and returns a transaction ID with fee split breakdown.
 
-**Request fields (JSON body):**
+**Request fields (form parameters, read with `request.getParameter`):**
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `card_name` | string | yes | Cardholder name |
-| `card_number` | string | yes | Card number (spaces stripped) |
-| `card_expiry` | string | yes | Expiry in `MM/YY` format |
-| `card_cvv` | string | yes | CVV / security code |
+| `payment_token` | string | yes | Single use token from the Hosted Fields (`paymentReference` in the `token-success` event) |
 | `billing_zip` | string | yes | Billing postal code |
 | `amount` | string | yes | Amount (minimum `"0.50"`) |
 | `seller_id` | string | yes | Seller ID from `data/mock-sellers.json` |
 | `platform_fee_rate` | double | no | Platform fee % 5–25 (default: env value or `10`) |
 
-**Example request:**
-```json
-{
-  "card_name": "Jane Doe",
-  "card_number": "4263970000005262",
-  "card_expiry": "12/26",
-  "card_cvv": "123",
-  "billing_zip": "12345",
-  "amount": "100.00",
-  "seller_id": "seller_001",
-  "platform_fee_rate": 10
-}
+**Example request** (the token comes from the page, `PMT_xxx` is a placeholder):
+```bash
+curl -X POST http://localhost:8000/process-embedded-payments-payment \
+  -F payment_token='PMT_xxx' \
+  -F billing_zip='12345' \
+  -F amount='100.00' \
+  -F seller_id='seller_001' \
+  -F platform_fee_rate='10'
 ```
 
 **Success response (200):**
@@ -195,14 +238,9 @@ Seller seller = sellerManager.getSellerById(sellerId);
 SplitCalculator calculator = new SplitCalculator(platformFeeRate);
 SplitDetails splitDetails = calculator.calculateSplit(amount);
 
-// 3. Parse expiry and build CreditCardData
-String[] expiryParts = cardExpiry.split("/");
+// 3. Build CreditCardData from the single use token (no card data on the server)
 CreditCardData card = new CreditCardData();
-card.setCardHolderName(cardName);
-card.setNumber(cardNumber.replaceAll("\\s", ""));
-card.setExpMonth(Integer.parseInt(expiryParts[0]));
-card.setExpYear(Integer.parseInt("20" + expiryParts[1]));
-card.setCvn(cardCvv);
+card.setToken(paymentToken);
 
 // 4. Process charge
 Address address = new Address();
@@ -247,7 +285,7 @@ docker-compose up java
 `seller_id` must match an entry in `data/mock-sellers.json`. The form populates the seller dropdown automatically, so direct API callers must use exact seller IDs from the file.
 
 **"Missing required fields" (400)**
-All of `card_name`, `card_number`, `card_expiry`, `card_cvv`, `billing_zip`, `amount`, and `seller_id` are required. Confirm all fields are present in the JSON request body.
+All of `payment_token`, `billing_zip`, `amount`, and `seller_id` are required. Confirm all fields are present in the form request.
 
 **"Payment processing failed" — GP-API error**
 Confirm `GP_APP_ID` and `GP_APP_KEY` are exported as shell environment variables before running `mvn clean package cargo:run`. System environment variables take precedence over `.env` values in Java. Use test card numbers, the TEST environment does not process real cards.
@@ -258,5 +296,8 @@ Requires Java 21+ and Maven 3.8+. Confirm with `java -version` and `mvn -v`. If 
 **Port conflict on startup**
 The Cargo plugin runs embedded Tomcat on port 8000. If that port is occupied, stop the conflicting process with `lsof -i :8000` or change `cargo.servlet.port` in `pom.xml`.
 
-**Expiry date rejected**
-`card_expiry` must be `MM/YY` — two digits, slash, two digits. The backend splits on `/` and prepends `20` to the year. Formats like `12/2026` or `1226` will fail parsing.
+**Card form does not load, or "Could not load the payment form"**
+The page calls `POST /get-access-token` first. If it returns 500 with "Could not create the access token", check that `GP_APP_ID` and `GP_APP_KEY` in `.env` are correct for the environment set in `GP_API_ENVIRONMENT`, then check the Tomcat console output for the SDK error. The app must also have the tokenization permission (`PMT_POST_Create_Single`).
+
+**403 `ACTION_NOT_AUTHORIZED`, code `40212` when submitting the card**
+"Permission not enabled to execute action". The GP API app does not have the tokenization permission (`PMT_POST_Create_Single`), so the iframes cannot create the single use token. Use a GP API app that has the permission.

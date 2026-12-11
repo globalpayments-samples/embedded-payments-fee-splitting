@@ -1,6 +1,6 @@
 # Node.js — Embedded Payments Fee Splitting
 
-Node.js/Express implementation of embedded payments processing with automatic fee splitting using the Global Payments GP-API. Card data is submitted directly to the server — no hosted fields or client-side tokenization required.
+Node.js/Express implementation of embedded payments processing with automatic fee splitting using the Global Payments GP-API. The card number, expiry, CVV and card holder name are entered in Global Payments Hosted Fields (iframes), so raw card data never reaches the server. The server creates an access token for the iframes and charges the single use token they return.
 
 ## Requirements
 
@@ -12,7 +12,7 @@ Node.js/Express implementation of embedded payments processing with automatic fe
 
 ```
 nodejs/
-├── server.js           # Express server — POST /process-embedded-payments-payment
+├── server.js           # Express server: POST /get-access-token, POST /process-embedded-payments-payment
 ├── index.html          # Payment form frontend
 ├── package.json        # globalpayments-api + dotenv + multer
 ├── lib/
@@ -92,32 +92,74 @@ config.country = 'US';
 ServicesContainer.configureService(config);
 ```
 
-## API Endpoint
+The `/get-access-token` handler builds a second `GpApiConfig` for the access token:
+
+```javascript
+import { GpApiConfig, GpApiService, Channel } from 'globalpayments-api';
+
+const tokenConfig = new GpApiConfig();
+tokenConfig.appId = process.env.GP_APP_ID;
+tokenConfig.appKey = process.env.GP_APP_KEY;
+tokenConfig.environment = config.environment;
+tokenConfig.channel = Channel.CardNotPresent;
+tokenConfig.country = 'US';
+tokenConfig.permissions = ['PMT_POST_Create_Single'];
+tokenConfig.secondsToExpire = 600;
+
+const accessToken = await GpApiService.generateTransactionKey(tokenConfig);
+// accessToken.accessToken is returned to the page
+```
+
+## API Endpoints
+
+### POST /get-access-token
+
+Returns a short lived GP-API access token for the Hosted Fields on the page. It is created with `GpApiService.generateTransactionKey` with the `PMT_POST_Create_Single` permission and `secondsToExpire` of 600, so it can only create a single use payment token. The request has no body.
+
+The GP API app behind `GP_APP_ID` and `GP_APP_KEY` needs the tokenization permission (`PMT_POST_Create_Single`) for this to work. A sandbox app without it gets `403 ACTION_NOT_AUTHORIZED` (detailed code `40212`, "Permission not enabled to execute action") when the iframes tokenize the card.
+
+**Example request:**
+```bash
+curl -X POST http://localhost:8000/get-access-token
+```
+
+**Success response (200):**
+```json
+{
+  "success": true,
+  "token": "<access token>",
+  "environment": "sandbox"
+}
+```
+
+`environment` is `"sandbox"`, or `"production"` when `GP_API_ENVIRONMENT=PRODUCTION`.
+
+**Error response (500):**
+```json
+{
+  "success": false,
+  "message": "Could not create the access token"
+}
+```
 
 ### POST /process-embedded-payments-payment
 
-Processes a charge and returns a transaction ID with fee split breakdown. Accepts both `application/json` and `multipart/form-data`.
+Charges the single use token from the Hosted Fields and returns a transaction ID with fee split breakdown. Accepts both `application/json` and `multipart/form-data`.
 
 **Request fields:**
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `card_name` | string | yes | Cardholder name |
-| `card_number` | string | yes | Card number (spaces stripped) |
-| `card_expiry` | string | yes | Expiry in `MM/YY` format |
-| `card_cvv` | string | yes | CVV / security code |
+| `payment_token` | string | yes | Single use token from the Hosted Fields (`paymentReference` in the `token-success` event) |
 | `billing_zip` | string | yes | Billing postal code |
 | `amount` | string | yes | Amount (minimum `"0.50"`) |
 | `seller_id` | string | yes | Seller ID from `data/mock-sellers.json` |
 | `platform_fee_rate` | float | no | Platform fee % 5–25 (default: env value or `10`) |
 
-**Example request:**
+**Example request** (the token comes from the page, `PMT_xxx` is a placeholder):
 ```json
 {
-  "card_name": "Jane Doe",
-  "card_number": "4263970000005262",
-  "card_expiry": "12/26",
-  "card_cvv": "123",
+  "payment_token": "PMT_xxx",
   "billing_zip": "12345",
   "amount": "100.00",
   "seller_id": "seller_001",
@@ -186,16 +228,9 @@ const seller = SellerManager.getSellerById(seller_id);
 const calculator = new SplitCalculator(platformFeeRate);
 const splitDetails = calculator.calculateSplit(amountNum);
 
-// 3. Parse expiry and build CreditCardData
-const [expiryMonth, expiryYearShort] = card_expiry.split('/');
-const expiryYear = '20' + expiryYearShort;
-
+// 3. Build CreditCardData from the single use token (no card data on the server)
 const card = new CreditCardData();
-card.cardHolderName = card_name;
-card.number = card_number.replace(/\s/g, '');
-card.expMonth = expiryMonth.padStart(2, '0');
-card.expYear = expiryYear;
-card.cvn = card_cvv;
+card.token = payment_token;
 
 // 4. Process charge
 const address = new Address();
@@ -240,7 +275,7 @@ docker-compose up nodejs
 `seller_id` must match a key in `data/mock-sellers.json`. The payment form populates the seller dropdown automatically, so direct API callers must use exact seller IDs from the file.
 
 **"Missing required fields" (400)**
-All of `card_name`, `card_number`, `card_expiry`, `card_cvv`, `billing_zip`, `amount`, and `seller_id` are required. The endpoint accepts both JSON body and `multipart/form-data`.
+All of `payment_token`, `billing_zip`, `amount`, and `seller_id` are required. The endpoint accepts both JSON body and `multipart/form-data`.
 
 **"Payment processing failed" — GP-API error**
 Confirm `GP_APP_ID` and `GP_APP_KEY` in `.env` are for the TEST environment. Restart the server after editing `.env` — environment variables are read at boot. Check the console for the full error message from GP-API.
@@ -248,8 +283,11 @@ Confirm `GP_APP_ID` and `GP_APP_KEY` in `.env` are for the TEST environment. Res
 **`import` syntax error on startup**
 The project uses ES module syntax. Confirm `"type": "module"` is present in `package.json` and you are running Node.js 24+. Check with `node --version`.
 
-**Expiry date rejected**
-`card_expiry` must be `MM/YY` with a forward slash. The backend splits on `/` — formats without it will return a 400 validation error.
+**Card form does not load, or "Could not load the payment form"**
+The page calls `POST /get-access-token` first. If it returns 500 with "Could not create the access token", check that `GP_APP_ID` and `GP_APP_KEY` in `.env` are correct for the environment set in `GP_API_ENVIRONMENT`, then check the server console for the SDK error. The app must also have the tokenization permission (`PMT_POST_Create_Single`).
+
+**403 `ACTION_NOT_AUTHORIZED`, code `40212` when submitting the card**
+"Permission not enabled to execute action". The GP API app does not have the tokenization permission (`PMT_POST_Create_Single`), so the iframes cannot create the single use token. Use a GP API app that has the permission.
 
 **Seller payout is negative**
 For very small amounts or large fee rates, payout can go negative. Validate `platform_fee_rate` at the API boundary for non-form callers; the form enforces 5–25%.
